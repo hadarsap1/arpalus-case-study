@@ -1,0 +1,1375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Arpalus · Case Study</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+<script>
+/**
+ * <deck-stage> — reusable web component for HTML decks.
+ *
+ * Handles:
+ *  (a) speaker notes — reads <script type="application/json" id="speaker-notes">
+ *      and posts {slideIndexChanged: N} to the parent window on nav.
+ *  (b) keyboard navigation — ←/→, PgUp/PgDn, Space, Home/End, number keys.
+ *  (c) press R to reset to slide 0 (with a tasteful keyboard hint).
+ *  (d) bottom-center overlay showing slide count + hints, fades out on idle.
+ *  (e) auto-scaling — inner canvas is a fixed design size (default 1920×1080)
+ *      scaled with `transform: scale()` to fit the viewport, letterboxed.
+ *      Set the `noscale` attribute to render at authored size (1:1) — the
+ *      PPTX exporter sets this so its DOM capture sees unscaled geometry.
+ *  (f) print — `@media print` lays every slide out as its own page at the
+ *      design size, so the browser's Print → Save as PDF produces a clean
+ *      one-page-per-slide PDF with no extra setup.
+ *
+ * Slides are HIDDEN, not unmounted. Non-active slides stay in the DOM with
+ * `visibility: hidden` + `opacity: 0`, so their state (videos, iframes,
+ * form inputs, React trees) is preserved across navigation.
+ *
+ * Lifecycle event — the component dispatches a `slidechange` CustomEvent on
+ * itself whenever the active slide changes (including the initial mount).
+ * The event bubbles and composes out of shadow DOM, so you can listen on
+ * the <deck-stage> element or on document:
+ *
+ *   document.querySelector('deck-stage').addEventListener('slidechange', (e) => {
+ *     e.detail.index         // new 0-based index
+ *     e.detail.previousIndex // previous index, or -1 on init
+ *     e.detail.total         // total slide count
+ *     e.detail.slide         // the new active slide element
+ *     e.detail.previousSlide // the prior slide element, or null on init
+ *     e.detail.reason        // 'init' | 'keyboard' | 'click' | 'tap' | 'api'
+ *   });
+ *
+ * Persistence: none at the deck level. The host app keeps the current slide
+ * in its own URL (?slide=) and re-delivers it via location.hash on load, so a
+ * bare load with no hash always starts at slide 1.
+ *
+ * Usage:
+ *   <deck-stage width="1920" height="1080">
+ *     <section data-label="Title">...</section>
+ *     <section data-label="Agenda">...</section>
+ *   </deck-stage>
+ *
+ * Slides are the direct element children of <deck-stage>. Each slide is
+ * automatically tagged with:
+ *   - data-screen-label="NN Label"   (1-indexed, for comment flow)
+ *   - data-om-validate="no_overflowing_text,no_overlapping_text,slide_sized_text"
+ */
+
+(() => {
+  const DESIGN_W_DEFAULT = 1920;
+  const DESIGN_H_DEFAULT = 1080;
+  const OVERLAY_HIDE_MS = 1800;
+  const VALIDATE_ATTR = 'no_overflowing_text,no_overlapping_text,slide_sized_text';
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  const stylesheet = `
+    :host {
+      position: fixed;
+      inset: 0;
+      display: block;
+      background: #000;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+
+    .stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .canvas {
+      position: relative;
+      transform-origin: center center;
+      flex-shrink: 0;
+      background: #fff;
+      will-change: transform;
+    }
+
+    /* Slides live in light DOM (via <slot>) so authored CSS still applies.
+       We absolutely position each slotted child to stack them. */
+    ::slotted(*) {
+      position: absolute !important;
+      inset: 0 !important;
+      width: 100% !important;
+      height: 100% !important;
+      box-sizing: border-box !important;
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+      visibility: hidden;
+    }
+    ::slotted([data-deck-active]) {
+      opacity: 1;
+      pointer-events: auto;
+      visibility: visible;
+    }
+
+    /* Tap zones for mobile — back/forward thirds like Stories.
+       Transparent, no visible UI, don't block the overlay. */
+    .tapzones {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      z-index: 2147482000;
+      pointer-events: none;
+    }
+    .tapzone {
+      flex: 1;
+      pointer-events: auto;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Only activate tap zones on coarse pointers (touch devices). */
+    @media (hover: hover) and (pointer: fine) {
+      .tapzones { display: none; }
+    }
+
+    .overlay {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translate(-50%, 6px) scale(0.92);
+      filter: blur(6px);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      background: #000;
+      color: #fff;
+      border-radius: 999px;
+      font-size: 12px;
+      font-feature-settings: "tnum" 1;
+      letter-spacing: 0.01em;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 260ms ease, transform 260ms cubic-bezier(.2,.8,.2,1), filter 260ms ease;
+      transform-origin: center bottom;
+      z-index: 2147483000;
+      user-select: none;
+    }
+    .overlay[data-visible] {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translate(-50%, 0) scale(1);
+      filter: blur(0);
+    }
+
+    .btn {
+      appearance: none;
+      -webkit-appearance: none;
+      background: transparent;
+      border: 0;
+      margin: 0;
+      padding: 0;
+      color: inherit;
+      font: inherit;
+      cursor: default;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 28px;
+      min-width: 28px;
+      border-radius: 999px;
+      color: rgba(255,255,255,0.72);
+      transition: background 140ms ease, color 140ms ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+    .btn:active { background: rgba(255,255,255,0.18); }
+    .btn:focus { outline: none; }
+    .btn:focus-visible { outline: none; }
+    .btn::-moz-focus-inner { border: 0; }
+    .btn svg { width: 14px; height: 14px; display: block; }
+    .btn.reset {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      padding: 0 10px 0 12px;
+      gap: 6px;
+      color: rgba(255,255,255,0.72);
+    }
+    .btn.reset .kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 10px;
+      line-height: 1;
+      color: rgba(255,255,255,0.88);
+      background: rgba(255,255,255,0.12);
+      border-radius: 4px;
+    }
+
+    .count {
+      font-variant-numeric: tabular-nums;
+      color: #fff;
+      font-weight: 500;
+      padding: 0 8px;
+      min-width: 42px;
+      text-align: center;
+      font-size: 12px;
+    }
+    .count .sep { color: rgba(255,255,255,0.45); margin: 0 3px; font-weight: 400; }
+    .count .total { color: rgba(255,255,255,0.55); }
+
+    .divider {
+      width: 1px;
+      height: 14px;
+      background: rgba(255,255,255,0.18);
+      margin: 0 2px;
+    }
+
+    /* ── Print: one page per slide, no chrome ────────────────────────────
+       The screen layout stacks every slide at inset:0 inside a scaled
+       canvas; for print we want them in document flow at the authored
+       design size so the browser paginates one slide per sheet. The
+       @page size is set from the width/height attributes via the inline
+       <style id="deck-stage-print-page"> that connectedCallback injects
+       into <head> (the @page at-rule has no effect inside shadow DOM). */
+    @media print {
+      :host {
+        position: static;
+        inset: auto;
+        background: none;
+        overflow: visible;
+        color: inherit;
+      }
+      .stage { position: static; display: block; }
+      .canvas {
+        transform: none !important;
+        width: auto !important;
+        height: auto !important;
+        background: none;
+        will-change: auto;
+      }
+      ::slotted(*) {
+        position: relative !important;
+        inset: auto !important;
+        width: var(--deck-design-w) !important;
+        height: var(--deck-design-h) !important;
+        box-sizing: border-box !important;
+        opacity: 1 !important;
+        visibility: visible !important;
+        pointer-events: auto;
+        break-after: page;
+        page-break-after: always;
+        break-inside: avoid;
+        overflow: hidden;
+      }
+      ::slotted(*:last-child) {
+        break-after: auto;
+        page-break-after: auto;
+      }
+      .overlay, .tapzones { display: none !important; }
+    }
+  `;
+
+  class DeckStage extends HTMLElement {
+    static get observedAttributes() { return ['width', 'height', 'noscale']; }
+
+    constructor() {
+      super();
+      this._root = this.attachShadow({ mode: 'open' });
+      this._index = 0;
+      this._slides = [];
+      this._notes = [];
+      this._hideTimer = null;
+      this._mouseIdleTimer = null;
+
+      this._onKey = this._onKey.bind(this);
+      this._onResize = this._onResize.bind(this);
+      this._onSlotChange = this._onSlotChange.bind(this);
+      this._onMouseMove = this._onMouseMove.bind(this);
+      this._onTapBack = this._onTapBack.bind(this);
+      this._onTapForward = this._onTapForward.bind(this);
+    }
+
+    get designWidth() {
+      return parseInt(this.getAttribute('width'), 10) || DESIGN_W_DEFAULT;
+    }
+    get designHeight() {
+      return parseInt(this.getAttribute('height'), 10) || DESIGN_H_DEFAULT;
+    }
+
+    connectedCallback() {
+      this._render();
+      this._loadNotes();
+      this._syncPrintPageRule();
+      window.addEventListener('keydown', this._onKey);
+      window.addEventListener('resize', this._onResize);
+      window.addEventListener('mousemove', this._onMouseMove, { passive: true });
+      // Initial collection + layout happens via slotchange, which fires on mount.
+    }
+
+    disconnectedCallback() {
+      window.removeEventListener('keydown', this._onKey);
+      window.removeEventListener('resize', this._onResize);
+      window.removeEventListener('mousemove', this._onMouseMove);
+      if (this._hideTimer) clearTimeout(this._hideTimer);
+      if (this._mouseIdleTimer) clearTimeout(this._mouseIdleTimer);
+    }
+
+    attributeChangedCallback() {
+      if (this._canvas) {
+        this._canvas.style.width = this.designWidth + 'px';
+        this._canvas.style.height = this.designHeight + 'px';
+        this._canvas.style.setProperty('--deck-design-w', this.designWidth + 'px');
+        this._canvas.style.setProperty('--deck-design-h', this.designHeight + 'px');
+        this._fit();
+        this._syncPrintPageRule();
+      }
+    }
+
+    _render() {
+      const style = document.createElement('style');
+      style.textContent = stylesheet;
+
+      const stage = document.createElement('div');
+      stage.className = 'stage';
+
+      const canvas = document.createElement('div');
+      canvas.className = 'canvas';
+      canvas.style.width = this.designWidth + 'px';
+      canvas.style.height = this.designHeight + 'px';
+      canvas.style.setProperty('--deck-design-w', this.designWidth + 'px');
+      canvas.style.setProperty('--deck-design-h', this.designHeight + 'px');
+
+      const slot = document.createElement('slot');
+      slot.addEventListener('slotchange', this._onSlotChange);
+      canvas.appendChild(slot);
+      stage.appendChild(canvas);
+
+      // Tap zones (mobile): left third = back, right third = forward.
+      const tapzones = document.createElement('div');
+      tapzones.className = 'tapzones export-hidden';
+      tapzones.setAttribute('aria-hidden', 'true');
+      tapzones.setAttribute('data-noncommentable', '');
+      const tzBack = document.createElement('div');
+      tzBack.className = 'tapzone tapzone--back';
+      const tzMid = document.createElement('div');
+      tzMid.className = 'tapzone tapzone--mid';
+      tzMid.style.pointerEvents = 'none';
+      const tzFwd = document.createElement('div');
+      tzFwd.className = 'tapzone tapzone--fwd';
+      tzBack.addEventListener('click', this._onTapBack);
+      tzFwd.addEventListener('click', this._onTapForward);
+      tapzones.append(tzBack, tzMid, tzFwd);
+
+      // Overlay: compact, solid black, with clickable controls.
+      const overlay = document.createElement('div');
+      overlay.className = 'overlay export-hidden';
+      overlay.setAttribute('role', 'toolbar');
+      overlay.setAttribute('aria-label', 'Deck controls');
+      overlay.setAttribute('data-noncommentable', '');
+      overlay.innerHTML = `
+        <button class="btn prev" type="button" aria-label="Previous slide" title="Previous (←)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>
+        </button>
+        <span class="count" aria-live="polite"><span class="current">1</span><span class="sep">/</span><span class="total">1</span></span>
+        <button class="btn next" type="button" aria-label="Next slide" title="Next (→)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg>
+        </button>
+        <span class="divider"></span>
+        <button class="btn reset" type="button" aria-label="Reset to first slide" title="Reset (R)">Reset<span class="kbd">R</span></button>
+      `;
+
+      overlay.querySelector('.prev').addEventListener('click', () => this._go(this._index - 1, 'click'));
+      overlay.querySelector('.next').addEventListener('click', () => this._go(this._index + 1, 'click'));
+      overlay.querySelector('.reset').addEventListener('click', () => this._go(0, 'click'));
+
+      this._root.append(style, stage, tapzones, overlay);
+      this._canvas = canvas;
+      this._slot = slot;
+      this._overlay = overlay;
+      this._countEl = overlay.querySelector('.current');
+      this._totalEl = overlay.querySelector('.total');
+    }
+
+    /** @page must live in the document stylesheet — it's a no-op inside
+     *  shadow DOM. Inject/update a single <head> style tag so the print
+     *  sheet matches the design size and Save-as-PDF yields one slide per
+     *  page with no margins. */
+    _syncPrintPageRule() {
+      const id = 'deck-stage-print-page';
+      let tag = document.getElementById(id);
+      if (!tag) {
+        tag = document.createElement('style');
+        tag.id = id;
+        document.head.appendChild(tag);
+      }
+      tag.textContent =
+        '@page { size: ' + this.designWidth + 'px ' + this.designHeight + 'px; margin: 0; } ' +
+        '@media print { html, body { margin: 0 !important; padding: 0 !important; background: none !important; overflow: visible !important; height: auto !important; } ' +
+        '* { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }';
+    }
+
+    _onSlotChange() {
+      this._collectSlides();
+      this._restoreIndex();
+      this._applyIndex({ showOverlay: false, broadcast: true, reason: 'init' });
+      this._fit();
+    }
+
+    _collectSlides() {
+      const assigned = this._slot.assignedElements({ flatten: true });
+      this._slides = assigned.filter((el) => {
+        // Skip template/style/script nodes even if someone slots them.
+        const tag = el.tagName;
+        return tag !== 'TEMPLATE' && tag !== 'SCRIPT' && tag !== 'STYLE';
+      });
+
+      this._slides.forEach((slide, i) => {
+        const n = i + 1;
+        // Determine a label for comment flow: prefer explicit data-label,
+        // then an existing data-screen-label, then first heading, else "Slide".
+        let label = slide.getAttribute('data-label');
+        if (!label) {
+          const existing = slide.getAttribute('data-screen-label');
+          if (existing) {
+            // Strip any leading number the author may have included.
+            label = existing.replace(/^\s*\d+\s*/, '').trim() || existing;
+          }
+        }
+        if (!label) {
+          const h = slide.querySelector('h1, h2, h3, [data-title]');
+          if (h) label = (h.textContent || '').trim().slice(0, 40);
+        }
+        if (!label) label = 'Slide';
+        slide.setAttribute('data-screen-label', `${pad2(n)} ${label}`);
+
+        // Validation attribute for comment flow / auto-checks.
+        if (!slide.hasAttribute('data-om-validate')) {
+          slide.setAttribute('data-om-validate', VALIDATE_ATTR);
+        }
+
+        slide.setAttribute('data-deck-slide', String(i));
+      });
+
+      if (this._totalEl) this._totalEl.textContent = String(this._slides.length || 1);
+      if (this._index >= this._slides.length) this._index = Math.max(0, this._slides.length - 1);
+    }
+
+    _loadNotes() {
+      const tag = document.getElementById('speaker-notes');
+      if (!tag) { this._notes = []; return; }
+      try {
+        const parsed = JSON.parse(tag.textContent || '[]');
+        if (Array.isArray(parsed)) this._notes = parsed;
+      } catch (e) {
+        console.warn('[deck-stage] Failed to parse #speaker-notes JSON:', e);
+        this._notes = [];
+      }
+    }
+
+    _restoreIndex() {
+      // The host's ?slide= param is delivered as a #<int> hash (1-indexed) on
+      // the iframe src. No hash → slide 1; the deck itself keeps no position
+      // state across loads.
+      const h = (location.hash || '').match(/^#(\d+)$/);
+      if (h) {
+        const n = parseInt(h[1], 10) - 1;
+        if (n >= 0 && n < this._slides.length) this._index = n;
+      }
+    }
+
+    _applyIndex({ showOverlay = true, broadcast = true, reason = 'init' } = {}) {
+      if (!this._slides.length) return;
+      const prev = this._prevIndex == null ? -1 : this._prevIndex;
+      const curr = this._index;
+      // Keep the iframe's own hash in sync so an in-iframe location.reload()
+      // (reload banner path in viewer-handle.ts) lands on the current slide,
+      // not the stale deep-link hash from initial load.
+      try { history.replaceState(null, '', '#' + (curr + 1)); } catch (e) {}
+      this._slides.forEach((s, i) => {
+        if (i === curr) s.setAttribute('data-deck-active', '');
+        else s.removeAttribute('data-deck-active');
+      });
+      if (this._countEl) this._countEl.textContent = String(curr + 1);
+
+      if (broadcast) {
+        // (1) Legacy: host-window postMessage for speaker-notes renderers.
+        try { window.postMessage({ slideIndexChanged: curr }, '*'); } catch (e) {}
+
+        // (2) In-page CustomEvent on the <deck-stage> element itself.
+        //     Bubbles and composes out of shadow DOM so slide code can listen:
+        //       document.querySelector('deck-stage').addEventListener('slidechange', e => {
+        //         e.detail.index, e.detail.previousIndex, e.detail.total, e.detail.slide, e.detail.reason
+        //       });
+        const detail = {
+          index: curr,
+          previousIndex: prev,
+          total: this._slides.length,
+          slide: this._slides[curr] || null,
+          previousSlide: prev >= 0 ? (this._slides[prev] || null) : null,
+          reason: reason, // 'init' | 'keyboard' | 'click' | 'tap' | 'api'
+        };
+        this.dispatchEvent(new CustomEvent('slidechange', {
+          detail,
+          bubbles: true,
+          composed: true,
+        }));
+      }
+
+      this._prevIndex = curr;
+      if (showOverlay) this._flashOverlay();
+    }
+
+    _flashOverlay() {
+      if (!this._overlay) return;
+      this._overlay.setAttribute('data-visible', '');
+      if (this._hideTimer) clearTimeout(this._hideTimer);
+      this._hideTimer = setTimeout(() => {
+        this._overlay.removeAttribute('data-visible');
+      }, OVERLAY_HIDE_MS);
+    }
+
+    _fit() {
+      if (!this._canvas) return;
+      // PPTX export sets noscale so the DOM capture sees authored-size
+      // geometry — the scaled canvas is in shadow DOM, so the exporter's
+      // resetTransformSelector can't reach .canvas.style.transform directly.
+      if (this.hasAttribute('noscale')) {
+        this._canvas.style.transform = 'none';
+        return;
+      }
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const s = Math.min(vw / this.designWidth, vh / this.designHeight);
+      this._canvas.style.transform = `scale(${s})`;
+    }
+
+    _onResize() { this._fit(); }
+
+    _onMouseMove() {
+      // Keep overlay visible while mouse moves; hide after idle.
+      this._flashOverlay();
+    }
+
+    _onTapBack(e) {
+      e.preventDefault();
+      this._go(this._index - 1, 'tap');
+    }
+
+    _onTapForward(e) {
+      e.preventDefault();
+      this._go(this._index + 1, 'tap');
+    }
+
+    _onKey(e) {
+      // Ignore when the user is typing.
+      const t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key;
+      let handled = true;
+
+      if (key === 'ArrowRight' || key === 'PageDown' || key === ' ' || key === 'Spacebar') {
+        this._go(this._index + 1, 'keyboard');
+      } else if (key === 'ArrowLeft' || key === 'PageUp') {
+        this._go(this._index - 1, 'keyboard');
+      } else if (key === 'Home') {
+        this._go(0, 'keyboard');
+      } else if (key === 'End') {
+        this._go(this._slides.length - 1, 'keyboard');
+      } else if (key === 'r' || key === 'R') {
+        this._go(0, 'keyboard');
+      } else if (/^[0-9]$/.test(key)) {
+        // 1..9 jump to that slide; 0 jumps to 10.
+        const n = key === '0' ? 9 : parseInt(key, 10) - 1;
+        if (n < this._slides.length) this._go(n, 'keyboard');
+      } else {
+        handled = false;
+      }
+
+      if (handled) {
+        e.preventDefault();
+        this._flashOverlay();
+      }
+    }
+
+    _go(i, reason = 'api') {
+      if (!this._slides.length) return;
+      const clamped = Math.max(0, Math.min(this._slides.length - 1, i));
+      if (clamped === this._index) {
+        this._flashOverlay();
+        return;
+      }
+      this._index = clamped;
+      this._applyIndex({ showOverlay: true, broadcast: true, reason });
+    }
+
+    // Public API ------------------------------------------------------------
+
+    /** Current slide index (0-based). */
+    get index() { return this._index; }
+    /** Total slide count. */
+    get length() { return this._slides.length; }
+    /** Programmatically navigate. */
+    goTo(i) { this._go(i, 'api'); }
+    next() { this._go(this._index + 1, 'api'); }
+    prev() { this._go(this._index - 1, 'api'); }
+    reset() { this._go(0, 'api'); }
+  }
+
+  if (!customElements.get('deck-stage')) {
+    customElements.define('deck-stage', DeckStage);
+  }
+})();
+
+</script>
+<script type="application/json" id="speaker-notes">
+[
+  "I want to walk through one case study from Arpalus. I chose it because the underlying problem pattern is one I think TailorMed faces too: when the user of your product is not the customer paying for it, UX friction silently destroys enterprise ROI.",
+  "Arpalus was a computer-vision product embedded inside the Instacart shopper app. The setup is simple. Instacart paid us. They wanted real-time visibility into what was actually on shelves so they could improve product availability inside their own app. The work, however, was being done by gig workers, who were paid by the batch, not by the scan, and had no incentive to do it well.",
+  "In production the gap looked like this. The original UI was point detection: bounding boxes around each recognized product, plus warning modals telling shoppers to slow down and not tilt the device. For someone trying to finish a batch, this was friction stacked on friction. And it never told them when they were done.",
+  "Internally there were two camps. Engineering and the CEO wanted more constraints: gate submission, more warnings. I pushed back. Adding friction to a worker paid by the batch would either be ignored or push them off the feature. The right move was to change the paradigm, not police the user. We replaced point detection with a spatial coverage grid. \"Done\" became something you could see.",
+  "The bet paid off. Scan quality lifted by over forty-five percent in the first window. Just as importantly, shopper satisfaction with the scan flow jumped: it went from the lowest-rated step in the batch to one of the highest. Same user, same incentives, different paradigm.",
+  "This is why I'm telling this story in a TailorMed interview. Same shape, different industry. The health system pays. The financial navigator uses it. If the workflow is friction-heavy, they route around it, and the match rate the system is paying for drops.",
+  "Two takeaways I'd carry into TailorMed. UI paradigms shape behavior more reliably than warnings or training ever will. And I'd test the spatial concept earlier, in low-fi, instead of leaning on a training video to compensate for a UI I already suspected was wrong. Thank you."
+]
+</script>
+<style>
+  :root {
+    --paper: #f6f4ef;
+    --paper-2: #ffffff;
+    --paper-3: #ecebe5;
+    --ink: #0A2C34;
+    --ink-2: #4a6068;
+    --ink-3: #8a9499;
+    --teal: #0C85A3;
+    --teal-2: #65BFD5;
+    --teal-3: #BDE3ED;
+    --purple: #8B84BE;
+    --plum: #6D0035;
+    --plum-2: #AA3F73;
+    --olive: #638D33;
+    --olive-2: #8EBA5C;
+    --gold: #E3AA22;
+    --instacart: #FF7A00;
+    --line: rgba(10,44,52,0.10);
+    --line-2: rgba(10,44,52,0.06);
+  }
+  html, body { margin: 0; padding: 0; background: #1a1a1a; font-family: 'Inter', system-ui, sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; }
+  deck-stage { background: #1a1a1a; }
+  .slide { width: 1920px; height: 1080px; background: var(--paper); color: var(--ink); position: relative; overflow: hidden; box-sizing: border-box; }
+
+  .chrome { position: absolute; top: 64px; left: 112px; right: 112px; display: flex; justify-content: space-between; align-items: center; font-size: 18px; color: var(--ink-3); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; z-index: 5; }
+  .chrome .brand { display: flex; align-items: center; gap: 14px; color: var(--ink-2); }
+  .chrome .brand .dot { width: 10px; height: 10px; background: var(--teal); border-radius: 999px; }
+  .foot { position: absolute; bottom: 64px; left: 112px; right: 112px; display: flex; justify-content: space-between; align-items: center; font-size: 16px; color: var(--ink-3); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; z-index: 5; }
+  .body { position: absolute; top: 168px; bottom: 152px; left: 112px; right: 112px; display: flex; flex-direction: column; }
+
+  .eyebrow { font-size: 22px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--teal); display: inline-flex; align-items: center; gap: 16px; font-weight: 600; }
+  .eyebrow::before { content: ""; width: 36px; height: 1px; background: var(--teal); }
+
+  h1.t { font-size: 152px; font-weight: 600; line-height: 0.96; letter-spacing: -0.045em; margin: 36px 0 0; color: var(--ink); text-wrap: balance; }
+  h2.t { font-size: 104px; font-weight: 600; line-height: 1.0; letter-spacing: -0.035em; margin: 28px 0 0; color: var(--ink); text-wrap: balance; }
+  .lede { color: var(--ink-2); font-size: 28px; font-weight: 400; line-height: 1.5; margin-top: 36px; max-width: 920px; text-wrap: pretty; }
+
+  .tm-ico { width: 64px; height: 64px; flex-shrink: 0; }
+
+  /* ============ SLIDE 1 — TITLE ============ */
+  .s1 .body { justify-content: center; }
+  .s1 .meta-row { display: flex; gap: 96px; padding-top: 56px; margin-top: 80px; border-top: 1px solid var(--line); }
+  .s1 .meta-row .k { font-size: 16px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
+  .s1 .meta-row .v { margin-top: 12px; font-size: 28px; font-weight: 500; color: var(--ink); display: flex; align-items: center; gap: 14px; }
+  .s1 .meta-row .v img.ic-logo { height: 44px; width: auto; display: block; }
+  .s1 .deco { position: absolute; top: 96px; right: 112px; display: flex; gap: 18px; }
+  .s1 .deco svg { width: 96px; height: 96px; }
+
+  /* ============ SLIDE 2 — OVERVIEW ============ */
+  .s2 .body { display: grid; grid-template-columns: 1fr 1fr; gap: 96px; align-items: center; }
+  .arp-block { margin-top: 44px; padding: 26px 36px; background: var(--paper-2); border: 1px solid var(--line); border-radius: 18px; display: inline-flex; align-items: center; gap: 32px; width: fit-content; }
+  .arp-block img.logo { height: 50px; width: auto; display: block; object-fit: contain; }
+  .arp-block .x { color: var(--ink-3); }
+  .arp-block .within { font-size: 16px; color: var(--ink-3); font-weight: 500; letter-spacing: 0.12em; text-transform: uppercase; }
+
+  .three-up { display: flex; flex-direction: column; gap: 20px; }
+  .who-row { background: var(--paper-2); border: 1px solid var(--line); border-radius: 18px; padding: 28px 32px; display: grid; grid-template-columns: 64px 1fr auto; gap: 28px; align-items: center; }
+  .who-row .role { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
+  .who-row .name { font-size: 36px; font-weight: 600; color: var(--ink); margin-top: 4px; letter-spacing: -0.015em; line-height: 1.05; }
+  .who-row .tag { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--teal); font-weight: 700; padding: 8px 16px; background: var(--teal-3); border-radius: 999px; }
+  .who-row.is-customer .tag { color: var(--plum); background: rgba(170,63,115,0.15); }
+  .who-row.is-user .tag { color: var(--gold); background: rgba(227,170,34,0.18); }
+
+  /* ============ SLIDE 3 — CHALLENGE ============ */
+  .s3 .body { display: grid; grid-template-columns: 1fr 0.95fr; gap: 96px; align-items: center; }
+  .s3 .col-left { display: flex; flex-direction: column; }
+  .pain-list { margin-top: 48px; display: flex; flex-direction: column; gap: 18px; }
+  .pain-item { display: grid; grid-template-columns: 24px 1fr; gap: 22px; align-items: baseline; padding-bottom: 18px; border-bottom: 1px solid var(--line-2); }
+  .pain-item:last-child { border-bottom: 0; }
+  .pain-item .num { font-size: 16px; color: var(--plum-2); font-weight: 700; letter-spacing: 0.05em; padding-top: 6px; }
+  .pain-item .what { font-size: 28px; color: var(--ink); font-weight: 500; line-height: 1.35; letter-spacing: -0.015em; }
+
+  .s3 .col-right { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 0; }
+  .s3-title { font-size: 60px !important; line-height: 1.08 !important; }
+  .origin-body { font-size: 19px; line-height: 1.5; color: var(--ink); }
+  .phone-frame { position: relative; width: auto; height: 700px; aspect-ratio: 424 / 922; border-radius: 44px; overflow: hidden; background: #000; box-shadow: 0 40px 80px -30px rgba(10,44,52,0.35); border: 1px solid rgba(0,0,0,0.5); flex-shrink: 0; }
+  .phone-frame img, .phone-frame video { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .origin-block { margin-top: 12px; display: flex; flex-direction: column; gap: 16px; }
+  .origin-row { display: grid; grid-template-columns: 132px 1fr; gap: 22px; align-items: start; padding: 16px 0; border-top: 1px solid var(--line-2); }
+  .origin-row:last-child { border-bottom: 1px solid var(--line-2); }
+  .origin-tag { font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; font-weight: 700; color: var(--ink-3); padding-top: 4px; }
+  .origin-tag.inherit { color: var(--accent, #AA3F73); }
+  .origin-body { font-size: 19px; line-height: 1.55; color: var(--ink); }
+  .origin-body b { font-weight: 600; }
+  .s3 .pain-list { margin-top: 28px; }
+  .s3 .pain-item .what { font-size: 22px; }
+  .phone-cap { text-align: center; margin-top: 24px; font-size: 18px; color: var(--ink-3); letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600; }
+
+  /* ============ SLIDE 4 — APPROACH ============ */
+  .s4 .body { display: grid; grid-template-columns: 1fr 1fr; gap: 96px; align-items: center; }
+
+  .stance-stack { display: flex; flex-direction: column; gap: 16px; margin-top: 44px; }
+  .stance { padding: 24px 28px; border-radius: 14px; background: var(--paper-2); border: 1px solid var(--line); display: grid; grid-template-columns: 180px 1fr; gap: 24px; align-items: center; }
+  .stance .who { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); font-weight: 700; }
+  .stance .said { font-size: 22px; color: var(--ink-2); line-height: 1.4; }
+  .stance.mine { background: var(--ink); border-color: var(--ink); }
+  .stance.mine .who { color: var(--teal-2); }
+  .stance.mine .said { color: #fff; font-weight: 500; }
+
+  .compare { display: flex; flex-direction: column; gap: 16px; }
+  .compare-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .compare-pair .h { padding: 18px 22px; border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .compare-pair .h .lbl { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; font-weight: 700; }
+  .compare-pair .h .name { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+  .compare-pair .h.before { background: var(--paper-3); }
+  .compare-pair .h.before .lbl { color: var(--ink-3); }
+  .compare-pair .h.before .name { color: var(--ink-2); }
+  .compare-pair .h.after { background: var(--teal-3); }
+  .compare-pair .h.after .lbl { color: var(--teal); }
+  .compare-pair .h.after .name { color: var(--ink); }
+
+  .viz-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .viz { background: #143038; border-radius: 14px; position: relative; aspect-ratio: 4 / 5; overflow: hidden; }
+  .viz .shelf { position: absolute; inset: 0; background: repeating-linear-gradient(0deg, rgba(255,255,255,0.04) 0 1px, transparent 1px 80px); }
+  .bbox { position: absolute; border: 2px solid var(--olive-2); border-radius: 3px; }
+  .bbox::before { content: ""; position: absolute; top: 50%; left: 50%; width: 18px; height: 18px; border-radius: 50%; transform: translate(-50%, -50%); background: radial-gradient(circle at 35% 30%, #C7DFAC 0%, #8EBA5C 55%, #638D33 100%); box-shadow: 0 1px 2px rgba(0,0,0,0.25); }
+  .bbox.dim { border-color: rgba(180,190,200,0.5); }
+  .bbox.dim::before { background: radial-gradient(circle at 35% 30%, rgba(220,225,228,0.85) 0%, rgba(180,190,200,0.7) 55%, rgba(140,150,160,0.6) 100%); }
+  .grid-cov { position: absolute; inset: 18px 18px 50px; display: grid; grid-template-columns: repeat(6, 1fr); grid-template-rows: repeat(8, 1fr); gap: 5px; }
+  .grid-cov .tile { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06); border-radius: 3px; }
+  .grid-cov .tile.f1, .grid-cov .tile.f2, .grid-cov .tile.f3 { background: rgba(142, 186, 92, 0.55); border-color: rgba(199, 223, 172, 0.7); }
+  .progress { position: absolute; bottom: 18px; left: 18px; right: 18px; height: 10px; background: rgba(255,255,255,0.1); border-radius: 999px; overflow: hidden; }
+  .progress > i { display: block; height: 100%; width: 72%; background: var(--olive-2); }
+  .viz .pct { position: absolute; top: 14px; right: 18px; font-size: 14px; color: var(--olive-2); letter-spacing: 0.12em; font-weight: 700; font-family: ui-monospace, monospace; }
+  .viz .badge-bot { position: absolute; bottom: 14px; left: 18px; right: 18px; display: flex; justify-content: space-between; font-size: 14px; letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600; font-family: ui-monospace, monospace; }
+  .viz .badge-bot .ok { color: var(--olive-2); }
+  .viz .badge-bot .miss { color: rgba(180,190,200,0.7); }
+
+  /* ============ SLIDE 5 — RESULTS ============ */
+  .s5 .body { display: grid; grid-template-columns: 1.1fr 1fr; gap: 80px; align-items: center; }
+
+  .big-stat { display: flex; flex-direction: column; }
+  .big-stat .k { font-size: 18px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--teal); font-weight: 700; }
+  .big-stat .v { font-size: 360px; line-height: 0.86; font-weight: 600; letter-spacing: -0.07em; color: var(--ink); margin-top: 24px; display: flex; align-items: flex-start; gap: 0; }
+  .big-stat .v .sign { font-weight: 500; color: var(--teal); margin-right: 8px; }
+  .big-stat .v .unit { font-size: 140px; font-weight: 500; letter-spacing: -0.04em; color: var(--ink-3); margin-top: 32px; }
+  .big-stat .desc { margin-top: 32px; font-size: 24px; color: var(--ink-2); line-height: 1.45; max-width: 600px; }
+
+  .side-stat-stack { display: flex; flex-direction: column; gap: 24px; }
+  .side-stat { background: var(--paper-2); border: 1px solid var(--line); border-radius: 18px; padding: 36px 40px; }
+  .side-stat.dark { background: var(--ink); border-color: var(--ink); }
+  .side-stat .k { font-size: 16px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); font-weight: 700; }
+  .side-stat.dark .k { color: var(--teal-2); }
+  .side-stat .v { font-size: 84px; font-weight: 600; letter-spacing: -0.04em; line-height: 1; margin-top: 16px; color: var(--ink); display: flex; align-items: baseline; gap: 6px; }
+  .side-stat.dark .v { color: #fff; }
+  .side-stat .v .small { font-size: 36px; font-weight: 500; opacity: 0.7; letter-spacing: -0.02em; }
+  .side-stat .desc { margin-top: 18px; font-size: 18px; color: var(--ink-2); line-height: 1.45; }
+  .side-stat.dark .desc { color: rgba(255,255,255,0.78); }
+
+  /* ============ SLIDE 6 — PARALLEL ============ */
+  .s6 .body { display: grid; grid-template-rows: auto 1fr auto; gap: 36px; }
+  .parallel { display: grid; grid-template-columns: 1fr 100px 1fr; gap: 24px; align-items: stretch; }
+  .pcol { background: var(--paper-2); border: 1px solid var(--line); border-radius: 20px; padding: 40px 44px; display: flex; flex-direction: column; gap: 24px; }
+  .pcol.tm { background: var(--ink); border-color: var(--ink); }
+  .pcol-head { display: flex; align-items: center; gap: 20px; }
+  .pcol .domain { font-size: 14px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--teal); font-weight: 700; }
+  .pcol.tm .domain { color: var(--teal-2); }
+  .pcol h3 { margin: 0; font-size: 44px; line-height: 1.0; letter-spacing: -0.025em; font-weight: 600; color: var(--ink); }
+  .pcol.tm h3 { color: #fff; }
+  .triplet { display: grid; gap: 0; margin-top: 4px; }
+  .triplet .row { display: grid; grid-template-columns: 180px 1fr; gap: 24px; padding: 20px 0; border-top: 1px solid var(--line-2); align-items: baseline; }
+  .pcol.tm .triplet .row { border-top-color: rgba(255,255,255,0.1); }
+  .triplet .row .k { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); font-weight: 700; }
+  .pcol.tm .triplet .row .k { color: rgba(255,255,255,0.55); }
+  .triplet .row .v { font-size: 24px; color: var(--ink-2); line-height: 1.3; font-weight: 500; }
+  .pcol.tm .triplet .row .v { color: rgba(255,255,255,0.9); }
+  .triplet .row .v.user { color: var(--teal); font-weight: 700; }
+  .pcol.tm .triplet .row .v.user { color: var(--gold); font-weight: 700; }
+
+  .bridge { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--teal); font-size: 13px; letter-spacing: 0.16em; font-weight: 700; }
+  .bridge .line { width: 100%; height: 1px; background: linear-gradient(to right, transparent, var(--teal-2), transparent); }
+  .bridge .symbol { width: 64px; height: 64px; border: 1.5px solid var(--teal); border-radius: 999px; display: grid; place-items: center; color: var(--teal); font-size: 24px; background: var(--paper); }
+
+  .thesis { background: var(--teal-3); color: var(--ink); border-radius: 20px; padding: 36px 48px; }
+  .thesis .body-text { font-size: 32px; line-height: 1.35; color: var(--ink); text-wrap: pretty; font-weight: 500; letter-spacing: -0.015em; }
+  .thesis .body-text b { color: var(--teal); font-weight: 700; }
+
+  /* ============ SLIDE 7 — REFLECTION ============ */
+  .s7 .body { display: grid; grid-template-columns: 0.92fr 1.35fr; gap: 96px; align-items: stretch; padding-top: 8px; }
+  .reflect-head { display: flex; flex-direction: column; justify-content: center; }
+  .reflect-head .t { font-size: 76px; line-height: 1.05; }
+  .reflect-head .lede { font-size: 22px; line-height: 1.5; color: var(--ink-2); margin-top: 28px; max-width: 540px; text-wrap: pretty; }
+  .reflect-head .sig { margin-top: 44px; padding-top: 28px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 14px; font-size: 14px; color: var(--ink-3); letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600; }
+  .reflect-head .sig .swatch { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); }
+
+  .reflect-cards { display: flex; flex-direction: column; gap: 12px; }
+  .reflect-section-head { display: flex; align-items: baseline; gap: 14px; padding: 6px 4px 14px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+  .reflect-section-head .glyph { font-size: 28px; font-weight: 600; line-height: 1; font-family: ui-monospace, monospace; }
+  .reflect-section-head .lbl { font-size: 14px; letter-spacing: 0.18em; text-transform: uppercase; font-weight: 700; color: var(--ink-2); }
+  .reflect-section-head .sub { margin-left: auto; font-size: 14px; color: var(--ink-3); letter-spacing: 0.04em; font-weight: 500; }
+  .reflect-section.kept .reflect-section-head .glyph { color: var(--olive); }
+  .reflect-section.kept .reflect-section-head .lbl { color: var(--olive); }
+  .reflect-section.changed .reflect-section-head .glyph { color: var(--plum-2); }
+  .reflect-section.changed .reflect-section-head .lbl { color: var(--plum-2); }
+  .reflect-section + .reflect-section { margin-top: 28px; }
+
+  .reflect-row { display: grid; grid-template-columns: 1fr; gap: 4px; padding: 14px 4px; border-bottom: 1px solid var(--line-2); }
+  .reflect-row:last-child { border-bottom: 0; }
+  .reflect-row .lead { font-size: 22px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; line-height: 1.3; }
+  .reflect-row .body-text { font-size: 17px; color: var(--ink-2); line-height: 1.5; }
+</style>
+</head>
+<body>
+
+<deck-stage>
+
+  <!-- ============ SLIDE 1 — TITLE ============ -->
+  <section class="slide s1" data-screen-label="01 Title">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>Case Study · Arpalus</span></div>
+      <div>Head of Product · Interview</div>
+    </header>
+
+    <div class="deco">
+      <svg class="tm-ico" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" style="width:96px;height:96px;">
+        <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#0A2C34" stroke-opacity="0.08"/>
+        <path d="M16 26.21C16 19.47 21.47 14 28.21 14S40.42 19.47 40.42 26.21V42.57C40.42 44.15 39.14 45.43 37.57 45.43H18.86C17.28 45.43 16 44.15 16 42.57V26.21Z" fill="#0C85A3"/>
+        <path d="M29.38 35.35C29.38 30.21 33.55 26.04 38.69 26.04S48 30.21 48 35.35V47.82C48 49.02 47.02 50 45.82 50H31.56C30.36 50 29.38 49.02 29.38 47.82V35.35Z" fill="url(#g1)"/>
+        <defs><linearGradient id="g1" x1="38.69" y1="26.04" x2="38.69" y2="50"><stop stop-color="#BDE3ED"/><stop offset="1" stop-color="#65BFD5"/></linearGradient></defs>
+      </svg>
+      <svg class="tm-ico" viewBox="0 0 64 64" fill="none" style="width:96px;height:96px;">
+        <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#0A2C34" stroke-opacity="0.08"/>
+        <path d="M14.62 37.45C14.62 38.42 15.41 39.20 16.37 39.20H29.59C39.23 39.20 47.04 31.39 47.04 21.75C47.04 20.78 46.26 20 45.30 20H32.08C22.44 20 14.62 27.81 14.62 37.45Z" fill="#E3AA22"/>
+        <path d="M25.06 42.69C25.06 43.41 25.65 44 26.37 44H36.28C43.51 44 49.38 38.14 49.38 30.91C49.38 30.19 48.79 29.60 48.07 29.60H38.15C30.92 29.60 25.06 35.46 25.06 42.69Z" fill="url(#g3)"/>
+        <defs><linearGradient id="g3" x1="37.2" y1="44" x2="37.2" y2="29.6"><stop stop-color="#F1C14F"/><stop offset="1" stop-color="#F8D98F"/></linearGradient></defs>
+      </svg>
+    </div>
+
+    <div class="body">
+      <span class="eyebrow">When the user isn't the customer</span>
+      <h1 class="t">Solving<br/>ecosystem friction.</h1>
+
+      <div class="meta-row">
+        <div><div class="k">Product</div><div class="v"><img class="ic-logo" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB3aWR0aD0iMTQwcHgiIGhlaWdodD0iMzhweCIgdmlld0JveD0iMCAwIDE0MCAzOCIgdmVyc2lvbj0iMS4xIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIj4KICAgIDx0aXRsZT41MTlGQTkzNS1FM0NELTRCNDYtODRDRS0zNDNGRjA5MjMxQzFAMS41eDwvdGl0bGU+CiAgICA8ZGVmcz4KICAgICAgICA8cG9seWdvbiBpZD0icGF0aC0xIiBwb2ludHM9IjAgMzggMTM5LjM4MDkzNCAzOCAxMzkuMzgwOTM0IDAgMCAwIj48L3BvbHlnb24+CiAgICA8L2RlZnM+CiAgICA8ZyBpZD0iVUkiIHN0cm9rZT0ibm9uZSIgc3Ryb2tlLXdpZHRoPSIxIiBmaWxsPSJub25lIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiPgogICAgICAgIDxnIGlkPSI0LjAtQ29tcGFueS0vLUFib3V0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMjQwLjAwMDAwMCwgLTE3LjAwMDAwMCkiPgogICAgICAgICAgICA8ZyBpZD0iR3JvdXAtMTciIHRyYW5zZm9ybT0idHJhbnNsYXRlKDI0MC4wMDAwMDAsIDE3LjAwMDAwMCkiPgogICAgICAgICAgICAgICAgPHBhdGggZD0iTTEwLjk4MzMwNzIsMjUuOTgyNDk4IEM3LjMyNjc5NDEsMjUuOTgyNDk4IDQuMzUxODM4NTMsMjMuMDA3NTQyNCA0LjM1MTgzODUzLDE5LjM1MTAyOTMgQzQuMzUxODM4NTMsMTUuNjk0NTE2MSA3LjMyNjc5NDEsMTIuNzE5NjYxMSAxMC45ODMzMDcyLDEyLjcxOTY2MTEgQzE0LjQ0ODE3NjMsMTIuNzE5NjYxMSAxNy4yOTY1MDgxLDE1LjM5MjEyNjUgMTcuNTg1OTMzOSwxOC43ODMzMzI2IEwxNy41ODU5MzM5LDE5LjkxODcyNTkgQzE3LjI5NjUwODEsMjMuMzEwMDMyNiAxNC40NDgxNzYzLDI1Ljk4MjQ5OCAxMC45ODMzMDcyLDI1Ljk4MjQ5OCBNMjEuOTM3ODcyOSwxOC41OTc0MTY3IEwyMS45Mzc4NzI5LDguODg1ODc0NjIgTDE3LjU4NTkzMzksOC44ODU4NzQ2MiBMMTcuNTg1OTMzOSwxMC41ODAzMjIgQzE1Ljc0Njc3MzYsOS4xOTIzODQ1OSAxMy40NTk4MDczLDguMzY3NzIyMDQgMTAuOTgzMzA3Miw4LjM2NzcyMjA0IEM0LjkyNzA3MjMxLDguMzY3NzIyMDQgMCwxMy4yOTQ3OTQ0IDAsMTkuMzUxMDI5MyBDMCwyNS40MDczNjQ3IDQuOTI3MDcyMzEsMzAuMzM0MzM2NSAxMC45ODMzMDcyLDMwLjMzNDMzNjUgQzEzLjQ1OTgwNzMsMzAuMzM0MzM2NSAxNS43NDY3NzM2LDI5LjUwOTc3NDUgMTcuNTg1OTMzOSwyOC4xMjE3MzY2IEwxNy41ODU5MzM5LDI5LjYwOTE2NDEgTDIxLjkzNzg3MjksMjkuNjA5MTY0MSBMMjEuOTM3ODcyOSwyMC4xMDQ3NDIzIEMyMS45NTQ4NTY2LDE5Ljg1NTQxNCAyMS45NjY2MTQ1LDE5LjYwNDY3ODggMjEuOTY2NjE0NSwxOS4zNTEwMjkzIEMyMS45NjY2MTQ1LDE5LjA5NzQ4MDIgMjEuOTU0ODU2NiwxOC44NDY3NDUgMjEuOTM3ODcyOSwxOC41OTc0MTY3IiBpZD0iRmlsbC0xIiBmaWxsPSIjMDA3M0ZGIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNMTI4LjEzNDUwMSwxNC42MDQ5Njg3IEMxMjguMTM0NTAxLDEzLjA5OTY1MyAxMjkuNTU2MDA0LDEyLjM4ODk1MTkgMTMxLjE4NjMzNSwxMi4zODg5NTE5IEMxMzIuOTAwNDgsMTIuMzg4OTUxOSAxMzQuMzYzOTg5LDEzLjE0MTM1ODUgMTM1LjExNjM5NiwxNC43NzIwOTIgTDEzOC45MjExMzksMTIuNjM5ODg4MSBDMTM3LjQ1NzkzMSw5Ljg4MDI5MzQ1IDEzNC42MTQ5MjYsOC4yOTE2NjczNyAxMzEuMTg2MzM1LDguMjkxNjY3MzcgQzEyNi45MjE4MjcsOC4yOTE2NjczNyAxMjMuNTM1MzQ0LDEwLjc1ODIxODQgMTIzLjUzNTM0NCwxNC42ODgzNzk2IEMxMjMuNTM1MzQ0LDIyLjE3MjE0NyAxMzQuNzgyMTQ5LDIwLjA4MTY0ODUgMTM0Ljc4MjE0OSwyMy44MDI4ODA1IEMxMzQuNzgyMTQ5LDI1LjQ3NTMxOTUgMTMzLjIzNTEyOCwyNi4xNDQwMTM3IDEzMS4yMjgwNDEsMjYuMTQ0MDEzNyBDMTI4LjkyODYxMywyNi4xNDQwMTM3IDEyNy4yNTYxNzQsMjUuMDE1MTUyNSAxMjYuNTg3NTgsMjMuMTMzODg0OCBMMTIyLjY5OTEyNSwyNS4zOTE2MDcxIEMxMjQuMDM2ODE1LDI4LjQwMjEzNzkgMTI3LjA0NzM0NSwzMC4yODM0MDU2IDEzMS4yMjgwNDEsMzAuMjgzNDA1NiBDMTM1Ljc0Mzc4NywzMC4yODM0MDU2IDEzOS4zODA5MDQsMjguMDI1NjgzNCAxMzkuMzgwOTA0LDIzLjg0NDU4NiBDMTM5LjM4MDkwNCwxNi4xMDk3ODE5IDEyOC4xMzQ1MDEsMTguNDA5NjExNiAxMjguMTM0NTAxLDE0LjYwNDk2ODciIGlkPSJGaWxsLTMiIGZpbGw9IiMwMDczRkYiPjwvcGF0aD4KICAgICAgICAgICAgICAgIDxwYXRoIGQ9Ik0yNi42NDk1NTQxLDE4LjUxNTUzMzQgTDI2LjY0OTU1NDEsMjkuNjA5MDgzNyBMMzEuMDAxMzkyNywyOS42MDkwODM3IEwzMS4wMDEzOTI3LDE4LjUxNTUzMzQgQzMxLjAwMTM5MjcsMTUuNTQ4MzE1OSAzMy40MTU1ODU3LDEzLjEzNDIyMzMgMzYuMzgyODAzMiwxMy4xMzQyMjMzIEwzNi4zODI4MDMyLDguNzgyMjg0MzEgQzMxLjAxNTc2MzQsOC43ODIyODQzMSAyNi42NDk1NTQxLDEzLjE0ODU5NDEgMjYuNjQ5NTU0MSwxOC41MTU1MzM0IiBpZD0iRmlsbC01IiBmaWxsPSIjMDA3M0ZGIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNMTE1LjIyOTc4OCwyMC40NDM3NzI1IEMxMTUuMjI5Nzg4LDIzLjE1NTAyOSAxMTMuMDIzOTIyLDI1LjM2MDg5NTggMTEwLjMxMjY2NSwyNS4zNjA4OTU4IEMxMDcuNjAxNTA5LDI1LjM2MDg5NTggMTA1LjM5NTU0MiwyMy4xNTUwMjkgMTA1LjM5NTU0MiwyMC40NDM3NzI1IEwxMDUuMzk1NTQyLDguODg1OTM0OTIgTDEwMS4wNDM3MDMsOC44ODU5MzQ5MiBMMTAxLjA0MzcwMywyMC40NDM3NzI1IEMxMDEuMDQzNzAzLDI1LjU1NDc1MDggMTA1LjIwMTY4NywyOS43MTI3MzQzIDExMC4zMTI2NjUsMjkuNzEyNzM0MyBDMTE1LjQyMzY0MywyOS43MTI3MzQzIDExOS41ODE2MjcsMjUuNTU0NzUwOCAxMTkuNTgxNjI3LDIwLjQ0Mzc3MjUgTDExOS41ODE2MjcsOC44NDYwMzgzOCBMMTE1LjIyOTc4OCw4Ljg0NjAzODM4IEwxMTUuMjI5Nzg4LDIwLjQ0Mzc3MjUgWiIgaWQ9IkZpbGwtNyIgZmlsbD0iIzAwNzNGRiI+PC9wYXRoPgogICAgICAgICAgICAgICAgPHBhdGggZD0iTTUxLjkzMTg4MjksMjUuOTgyNTc4NCBDNDguMjc1MzY5NywyNS45ODI1Nzg0IDQ1LjMwMDQxNDEsMjMuMDA3NjIyOCA0NS4zMDA0MTQxLDE5LjM1MTEwOTcgQzQ1LjMwMDQxNDEsMTUuNjk0NTk2NSA0OC4yNzUzNjk3LDEyLjcxOTc0MTUgNTEuOTMxODgyOSwxMi43MTk3NDE1IEM1NS41ODgzOTYsMTIuNzE5NzQxNSA1OC41NjMzNTE2LDE1LjY5NDU5NjUgNTguNTYzMzUxNiwxOS4zNTExMDk3IEM1OC41NjMzNTE2LDIzLjAwNzYyMjggNTUuNTg4Mzk2LDI1Ljk4MjU3ODQgNTEuOTMxODgyOSwyNS45ODI1Nzg0IE01MS45MzE4ODI5LDguMzY3ODAyNDQgQzQ5LjE1Mzc5NzEsOC4zNjc4MDI0NCA0Ni42MTUwOTA3LDkuNDA2NjE5OTggNDQuNjc4NzUxNiwxMS4xMTM2MjkyIEw0NC42Nzg3NTE2LDguODg1OTU1MDIgTDQwLjMyNjkxMzEsOC44ODU5NTUwMiBMNDAuMzI2OTEzMSwzNy45OTk5Nzk5IEw0NC42Nzg3NTE2LDM3Ljk5OTk3OTkgTDQ0LjY3ODc1MTYsMjcuNTg4NjkwNiBDNDYuNjE1MDkwNywyOS4yOTU1OTk0IDQ5LjE1Mzc5NzEsMzAuMzM0NDE2OSA1MS45MzE4ODI5LDMwLjMzNDQxNjkgQzU3Ljk4ODExNzgsMzAuMzM0NDE2OSA2Mi45MTUxOTAxLDI1LjQwNzQ0NTEgNjIuOTE1MTkwMSwxOS4zNTExMDk3IEM2Mi45MTUxOTAxLDEzLjI5NDg3NDggNTcuOTg4MTE3OCw4LjM2NzgwMjQ0IDUxLjkzMTg4MjksOC4zNjc4MDI0NCIgaWQ9IkZpbGwtOSIgZmlsbD0iIzAwNzNGRiI+PC9wYXRoPgogICAgICAgICAgICAgICAgPG1hc2sgaWQ9Im1hc2stMiIgZmlsbD0id2hpdGUiPgogICAgICAgICAgICAgICAgICAgIDx1c2UgeGxpbms6aHJlZj0iI3BhdGgtMSI+PC91c2U+CiAgICAgICAgICAgICAgICA8L21hc2s+CiAgICAgICAgICAgICAgICA8ZyBpZD0iQ2xpcC0xMiI+PC9nPgogICAgICAgICAgICAgICAgPHBvbHlnb24gaWQ9IkZpbGwtMTEiIGZpbGw9IiMwMDczRkYiIG1hc2s9InVybCgjbWFzay0yKSIgcG9pbnRzPSI5Mi4zMzk4OTU1IDI5LjYwOTE2NDEgOTYuNjkxNzM0IDI5LjYwOTE2NDEgOTYuNjkxNzM0IDAuMDA5MjQ1NTQ2NDggOTIuMzM5ODk1NSAwLjAwOTI0NTU0NjQ4Ij48L3BvbHlnb24+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNNzYuOTE5NzgxMSwyNS45ODI0OTggQzczLjI2MzI2OCwyNS45ODI0OTggNzAuMjg4MzEyNCwyMy4wMDc1NDI0IDcwLjI4ODMxMjQsMTkuMzUxMDI5MyBDNzAuMjg4MzEyNCwxNS42OTQ1MTYxIDczLjI2MzI2OCwxMi43MTk2NjExIDc2LjkxOTc4MTEsMTIuNzE5NjYxMSBDODAuMzg0NjUwMiwxMi43MTk2NjExIDgzLjIzMjk4MiwxNS4zOTIxMjY1IDgzLjUyMjQwNzgsMTguNzgzMzMyNiBMODMuNTIyNDA3OCwxOS45MTg3MjU5IEM4My4yMzI5ODIsMjMuMzEwMDMyNiA4MC4zODQ2NTAyLDI1Ljk4MjQ5OCA3Ni45MTk3ODExLDI1Ljk4MjQ5OCBNODcuODc0MzQ2OCwxOC41OTc0MTY3IEw4Ny44NzQzNDY4LDguODg1ODc0NjIgTDgzLjUyMjQwNzgsOC44ODU4NzQ2MiBMODMuNTIyNDA3OCwxMC41ODAzMjIgQzgxLjY4MzI0NzUsOS4xOTIzODQ1OSA3OS4zOTYyODEyLDguMzY3NzIyMDQgNzYuOTE5NzgxMSw4LjM2NzcyMjA0IEM3MC44NjM1NDYyLDguMzY3NzIyMDQgNjUuOTM2NDczOSwxMy4yOTQ3OTQ0IDY1LjkzNjQ3MzksMTkuMzUxMDI5MyBDNjUuOTM2NDczOSwyNS40MDczNjQ3IDcwLjg2MzU0NjIsMzAuMzM0MzM2NSA3Ni45MTk3ODExLDMwLjMzNDMzNjUgQzc5LjM5NjI4MTIsMzAuMzM0MzM2NSA4MS42ODMyNDc1LDI5LjUwOTc3NDUgODMuNTIyNDA3OCwyOC4xMjE3MzY2IEw4My41MjI0MDc4LDI5LjYwOTE2NDEgTDg3Ljg3NDM0NjgsMjkuNjA5MTY0MSBMODcuODc0MzQ2OCwyMC4xMDQ3NDIzIEM4Ny44OTEzMzA0LDE5Ljg1NTQxNCA4Ny45MDMwODg0LDE5LjYwNDY3ODggODcuOTAzMDg4NCwxOS4zNTEwMjkzIEM4Ny45MDMwODg0LDE5LjA5NzQ4MDIgODcuODkxMzMwNCwxOC44NDY3NDUgODcuODc0MzQ2OCwxOC41OTc0MTY3IiBpZD0iRmlsbC0xMyIgZmlsbD0iIzAwNzNGRiIgbWFzaz0idXJsKCNtYXNrLTIpIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNODUuMzI2MTkzOCwtMS4wMDQ5NTA3ZS0wNSBDODMuOTAyOTgyNiwtMS4wMDQ5NTA3ZS0wNSA4Mi43NDkyOTkyLDEuMTUzNjczMzYgODIuNzQ5Mjk5MiwyLjU3Njg4NDU1IEM4Mi43NDkyOTkyLDQuMDAwMDk1NzMgODMuOTAyOTgyNiw1LjE1Mzc3OTE0IDg1LjMyNjE5MzgsNS4xNTM3NzkxNCBDODYuNzQ5NDA1LDUuMTUzNzc5MTQgODcuOTAzMDg4NCw0LjAwMDA5NTczIDg3LjkwMzA4ODQsMi41NzY4ODQ1NSBDODcuOTAzMDg4NCwxLjE1MzY3MzM2IDg2Ljc0OTQwNSwtMS4wMDQ5NTA3ZS0wNSA4NS4zMjYxOTM4LC0xLjAwNDk1MDdlLTA1IiBpZD0iRmlsbC0xNCIgZmlsbD0iIzAwNzNGRiIgbWFzaz0idXJsKCNtYXNrLTIpIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNNzguNjM0MTA2NCwtMS4wMDQ5NTA3ZS0wNSBDNzcuMjEwODk1MywtMS4wMDQ5NTA3ZS0wNSA3Ni4wNTcyMTE4LDEuMTUzNjczMzYgNzYuMDU3MjExOCwyLjU3Njg4NDU1IEM3Ni4wNTcyMTE4LDQuMDAwMDk1NzMgNzcuMjEwODk1Myw1LjE1Mzc3OTE0IDc4LjYzNDEwNjQsNS4xNTM3NzkxNCBDODAuMDU3MzE3Niw1LjE1Mzc3OTE0IDgxLjIxMTAwMSw0LjAwMDA5NTczIDgxLjIxMTAwMSwyLjU3Njg4NDU1IEM4MS4yMTEwMDEsMS4xNTM2NzMzNiA4MC4wNTczMTc2LC0xLjAwNDk1MDdlLTA1IDc4LjYzNDEwNjQsLTEuMDA0OTUwN2UtMDUiIGlkPSJGaWxsLTE1IiBmaWxsPSIjRjc0MDZGIiBtYXNrPSJ1cmwoI21hc2stMikiPjwvcGF0aD4KICAgICAgICAgICAgICAgIDxwYXRoIGQ9Ik03MS45NDIwMDkxLC0xLjAwNDk1MDdlLTA1IEM3MC41MTg3OTc5LC0xLjAwNDk1MDdlLTA1IDY5LjM2NTExNDUsMS4xNTM2NzMzNiA2OS4zNjUxMTQ1LDIuNTc2ODg0NTUgQzY5LjM2NTExNDUsNC4wMDAwOTU3MyA3MC41MTg3OTc5LDUuMTUzNzc5MTQgNzEuOTQyMDA5MSw1LjE1Mzc3OTE0IEM3My4zNjUyMjAyLDUuMTUzNzc5MTQgNzQuNTE4OTAzNyw0LjAwMDA5NTczIDc0LjUxODkwMzcsMi41NzY4ODQ1NSBDNzQuNTE4OTAzNywxLjE1MzY3MzM2IDczLjM2NTIyMDIsLTEuMDA0OTUwN2UtMDUgNzEuOTQyMDA5MSwtMS4wMDQ5NTA3ZS0wNSIgaWQ9IkZpbGwtMTYiIGZpbGw9IiM4Q0M2M0YiIG1hc2s9InVybCgjbWFzay0yKSI+PC9wYXRoPgogICAgICAgICAgICA8L2c+CiAgICAgICAgPC9nPgogICAgPC9nPgo8L3N2Zz4=" alt="Arpalus" /></div></div>
+        <div><div class="k">Customer</div><div class="v"><img class="ic-logo" src="data:image/png;base64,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" alt="Instacart" /></div></div>
+        <div><div class="k">My role</div><div class="v">Head of Product</div></div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>For TailorMed</div>
+      <div>01 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 2 — OVERVIEW ============ -->
+  <section class="slide s2" data-screen-label="02 Overview">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>01 · The setup</span></div>
+      <div>Two parties · two incentives</div>
+    </header>
+
+    <div class="body">
+      <div>
+        <span class="eyebrow">What it is</span>
+        <h2 class="t">Shoppers as a sensor network.</h2>
+        <p class="lede">A computer-vision SDK embedded in the Instacart shopper app. Gig workers passively captured shelf imagery during batches. Instacart used the data to improve product availability inside their own app.</p>
+
+        <div class="arp-block">
+          <img class="logo" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB3aWR0aD0iMTQwcHgiIGhlaWdodD0iMzhweCIgdmlld0JveD0iMCAwIDE0MCAzOCIgdmVyc2lvbj0iMS4xIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIj4KICAgIDx0aXRsZT41MTlGQTkzNS1FM0NELTRCNDYtODRDRS0zNDNGRjA5MjMxQzFAMS41eDwvdGl0bGU+CiAgICA8ZGVmcz4KICAgICAgICA8cG9seWdvbiBpZD0icGF0aC0xIiBwb2ludHM9IjAgMzggMTM5LjM4MDkzNCAzOCAxMzkuMzgwOTM0IDAgMCAwIj48L3BvbHlnb24+CiAgICA8L2RlZnM+CiAgICA8ZyBpZD0iVUkiIHN0cm9rZT0ibm9uZSIgc3Ryb2tlLXdpZHRoPSIxIiBmaWxsPSJub25lIiBmaWxsLXJ1bGU9ImV2ZW5vZGQiPgogICAgICAgIDxnIGlkPSI0LjAtQ29tcGFueS0vLUFib3V0IiB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMjQwLjAwMDAwMCwgLTE3LjAwMDAwMCkiPgogICAgICAgICAgICA8ZyBpZD0iR3JvdXAtMTciIHRyYW5zZm9ybT0idHJhbnNsYXRlKDI0MC4wMDAwMDAsIDE3LjAwMDAwMCkiPgogICAgICAgICAgICAgICAgPHBhdGggZD0iTTEwLjk4MzMwNzIsMjUuOTgyNDk4IEM3LjMyNjc5NDEsMjUuOTgyNDk4IDQuMzUxODM4NTMsMjMuMDA3NTQyNCA0LjM1MTgzODUzLDE5LjM1MTAyOTMgQzQuMzUxODM4NTMsMTUuNjk0NTE2MSA3LjMyNjc5NDEsMTIuNzE5NjYxMSAxMC45ODMzMDcyLDEyLjcxOTY2MTEgQzE0LjQ0ODE3NjMsMTIuNzE5NjYxMSAxNy4yOTY1MDgxLDE1LjM5MjEyNjUgMTcuNTg1OTMzOSwxOC43ODMzMzI2IEwxNy41ODU5MzM5LDE5LjkxODcyNTkgQzE3LjI5NjUwODEsMjMuMzEwMDMyNiAxNC40NDgxNzYzLDI1Ljk4MjQ5OCAxMC45ODMzMDcyLDI1Ljk4MjQ5OCBNMjEuOTM3ODcyOSwxOC41OTc0MTY3IEwyMS45Mzc4NzI5LDguODg1ODc0NjIgTDE3LjU4NTkzMzksOC44ODU4NzQ2MiBMMTcuNTg1OTMzOSwxMC41ODAzMjIgQzE1Ljc0Njc3MzYsOS4xOTIzODQ1OSAxMy40NTk4MDczLDguMzY3NzIyMDQgMTAuOTgzMzA3Miw4LjM2NzcyMjA0IEM0LjkyNzA3MjMxLDguMzY3NzIyMDQgMCwxMy4yOTQ3OTQ0IDAsMTkuMzUxMDI5MyBDMCwyNS40MDczNjQ3IDQuOTI3MDcyMzEsMzAuMzM0MzM2NSAxMC45ODMzMDcyLDMwLjMzNDMzNjUgQzEzLjQ1OTgwNzMsMzAuMzM0MzM2NSAxNS43NDY3NzM2LDI5LjUwOTc3NDUgMTcuNTg1OTMzOSwyOC4xMjE3MzY2IEwxNy41ODU5MzM5LDI5LjYwOTE2NDEgTDIxLjkzNzg3MjksMjkuNjA5MTY0MSBMMjEuOTM3ODcyOSwyMC4xMDQ3NDIzIEMyMS45NTQ4NTY2LDE5Ljg1NTQxNCAyMS45NjY2MTQ1LDE5LjYwNDY3ODggMjEuOTY2NjE0NSwxOS4zNTEwMjkzIEMyMS45NjY2MTQ1LDE5LjA5NzQ4MDIgMjEuOTU0ODU2NiwxOC44NDY3NDUgMjEuOTM3ODcyOSwxOC41OTc0MTY3IiBpZD0iRmlsbC0xIiBmaWxsPSIjMDA3M0ZGIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNMTI4LjEzNDUwMSwxNC42MDQ5Njg3IEMxMjguMTM0NTAxLDEzLjA5OTY1MyAxMjkuNTU2MDA0LDEyLjM4ODk1MTkgMTMxLjE4NjMzNSwxMi4zODg5NTE5IEMxMzIuOTAwNDgsMTIuMzg4OTUxOSAxMzQuMzYzOTg5LDEzLjE0MTM1ODUgMTM1LjExNjM5NiwxNC43NzIwOTIgTDEzOC45MjExMzksMTIuNjM5ODg4MSBDMTM3LjQ1NzkzMSw5Ljg4MDI5MzQ1IDEzNC42MTQ5MjYsOC4yOTE2NjczNyAxMzEuMTg2MzM1LDguMjkxNjY3MzcgQzEyNi45MjE4MjcsOC4yOTE2NjczNyAxMjMuNTM1MzQ0LDEwLjc1ODIxODQgMTIzLjUzNTM0NCwxNC42ODgzNzk2IEMxMjMuNTM1MzQ0LDIyLjE3MjE0NyAxMzQuNzgyMTQ5LDIwLjA4MTY0ODUgMTM0Ljc4MjE0OSwyMy44MDI4ODA1IEMxMzQuNzgyMTQ5LDI1LjQ3NTMxOTUgMTMzLjIzNTEyOCwyNi4xNDQwMTM3IDEzMS4yMjgwNDEsMjYuMTQ0MDEzNyBDMTI4LjkyODYxMywyNi4xNDQwMTM3IDEyNy4yNTYxNzQsMjUuMDE1MTUyNSAxMjYuNTg3NTgsMjMuMTMzODg0OCBMMTIyLjY5OTEyNSwyNS4zOTE2MDcxIEMxMjQuMDM2ODE1LDI4LjQwMjEzNzkgMTI3LjA0NzM0NSwzMC4yODM0MDU2IDEzMS4yMjgwNDEsMzAuMjgzNDA1NiBDMTM1Ljc0Mzc4NywzMC4yODM0MDU2IDEzOS4zODA5MDQsMjguMDI1NjgzNCAxMzkuMzgwOTA0LDIzLjg0NDU4NiBDMTM5LjM4MDkwNCwxNi4xMDk3ODE5IDEyOC4xMzQ1MDEsMTguNDA5NjExNiAxMjguMTM0NTAxLDE0LjYwNDk2ODciIGlkPSJGaWxsLTMiIGZpbGw9IiMwMDczRkYiPjwvcGF0aD4KICAgICAgICAgICAgICAgIDxwYXRoIGQ9Ik0yNi42NDk1NTQxLDE4LjUxNTUzMzQgTDI2LjY0OTU1NDEsMjkuNjA5MDgzNyBMMzEuMDAxMzkyNywyOS42MDkwODM3IEwzMS4wMDEzOTI3LDE4LjUxNTUzMzQgQzMxLjAwMTM5MjcsMTUuNTQ4MzE1OSAzMy40MTU1ODU3LDEzLjEzNDIyMzMgMzYuMzgyODAzMiwxMy4xMzQyMjMzIEwzNi4zODI4MDMyLDguNzgyMjg0MzEgQzMxLjAxNTc2MzQsOC43ODIyODQzMSAyNi42NDk1NTQxLDEzLjE0ODU5NDEgMjYuNjQ5NTU0MSwxOC41MTU1MzM0IiBpZD0iRmlsbC01IiBmaWxsPSIjMDA3M0ZGIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNMTE1LjIyOTc4OCwyMC40NDM3NzI1IEMxMTUuMjI5Nzg4LDIzLjE1NTAyOSAxMTMuMDIzOTIyLDI1LjM2MDg5NTggMTEwLjMxMjY2NSwyNS4zNjA4OTU4IEMxMDcuNjAxNTA5LDI1LjM2MDg5NTggMTA1LjM5NTU0MiwyMy4xNTUwMjkgMTA1LjM5NTU0MiwyMC40NDM3NzI1IEwxMDUuMzk1NTQyLDguODg1OTM0OTIgTDEwMS4wNDM3MDMsOC44ODU5MzQ5MiBMMTAxLjA0MzcwMywyMC40NDM3NzI1IEMxMDEuMDQzNzAzLDI1LjU1NDc1MDggMTA1LjIwMTY4NywyOS43MTI3MzQzIDExMC4zMTI2NjUsMjkuNzEyNzM0MyBDMTE1LjQyMzY0MywyOS43MTI3MzQzIDExOS41ODE2MjcsMjUuNTU0NzUwOCAxMTkuNTgxNjI3LDIwLjQ0Mzc3MjUgTDExOS41ODE2MjcsOC44NDYwMzgzOCBMMTE1LjIyOTc4OCw4Ljg0NjAzODM4IEwxMTUuMjI5Nzg4LDIwLjQ0Mzc3MjUgWiIgaWQ9IkZpbGwtNyIgZmlsbD0iIzAwNzNGRiI+PC9wYXRoPgogICAgICAgICAgICAgICAgPHBhdGggZD0iTTUxLjkzMTg4MjksMjUuOTgyNTc4NCBDNDguMjc1MzY5NywyNS45ODI1Nzg0IDQ1LjMwMDQxNDEsMjMuMDA3NjIyOCA0NS4zMDA0MTQxLDE5LjM1MTEwOTcgQzQ1LjMwMDQxNDEsMTUuNjk0NTk2NSA0OC4yNzUzNjk3LDEyLjcxOTc0MTUgNTEuOTMxODgyOSwxMi43MTk3NDE1IEM1NS41ODgzOTYsMTIuNzE5NzQxNSA1OC41NjMzNTE2LDE1LjY5NDU5NjUgNTguNTYzMzUxNiwxOS4zNTExMDk3IEM1OC41NjMzNTE2LDIzLjAwNzYyMjggNTUuNTg4Mzk2LDI1Ljk4MjU3ODQgNTEuOTMxODgyOSwyNS45ODI1Nzg0IE01MS45MzE4ODI5LDguMzY3ODAyNDQgQzQ5LjE1Mzc5NzEsOC4zNjc4MDI0NCA0Ni42MTUwOTA3LDkuNDA2NjE5OTggNDQuNjc4NzUxNiwxMS4xMTM2MjkyIEw0NC42Nzg3NTE2LDguODg1OTU1MDIgTDQwLjMyNjkxMzEsOC44ODU5NTUwMiBMNDAuMzI2OTEzMSwzNy45OTk5Nzk5IEw0NC42Nzg3NTE2LDM3Ljk5OTk3OTkgTDQ0LjY3ODc1MTYsMjcuNTg4NjkwNiBDNDYuNjE1MDkwNywyOS4yOTU1OTk0IDQ5LjE1Mzc5NzEsMzAuMzM0NDE2OSA1MS45MzE4ODI5LDMwLjMzNDQxNjkgQzU3Ljk4ODExNzgsMzAuMzM0NDE2OSA2Mi45MTUxOTAxLDI1LjQwNzQ0NTEgNjIuOTE1MTkwMSwxOS4zNTExMDk3IEM2Mi45MTUxOTAxLDEzLjI5NDg3NDggNTcuOTg4MTE3OCw4LjM2NzgwMjQ0IDUxLjkzMTg4MjksOC4zNjc4MDI0NCIgaWQ9IkZpbGwtOSIgZmlsbD0iIzAwNzNGRiI+PC9wYXRoPgogICAgICAgICAgICAgICAgPG1hc2sgaWQ9Im1hc2stMiIgZmlsbD0id2hpdGUiPgogICAgICAgICAgICAgICAgICAgIDx1c2UgeGxpbms6aHJlZj0iI3BhdGgtMSI+PC91c2U+CiAgICAgICAgICAgICAgICA8L21hc2s+CiAgICAgICAgICAgICAgICA8ZyBpZD0iQ2xpcC0xMiI+PC9nPgogICAgICAgICAgICAgICAgPHBvbHlnb24gaWQ9IkZpbGwtMTEiIGZpbGw9IiMwMDczRkYiIG1hc2s9InVybCgjbWFzay0yKSIgcG9pbnRzPSI5Mi4zMzk4OTU1IDI5LjYwOTE2NDEgOTYuNjkxNzM0IDI5LjYwOTE2NDEgOTYuNjkxNzM0IDAuMDA5MjQ1NTQ2NDggOTIuMzM5ODk1NSAwLjAwOTI0NTU0NjQ4Ij48L3BvbHlnb24+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNNzYuOTE5NzgxMSwyNS45ODI0OTggQzczLjI2MzI2OCwyNS45ODI0OTggNzAuMjg4MzEyNCwyMy4wMDc1NDI0IDcwLjI4ODMxMjQsMTkuMzUxMDI5MyBDNzAuMjg4MzEyNCwxNS42OTQ1MTYxIDczLjI2MzI2OCwxMi43MTk2NjExIDc2LjkxOTc4MTEsMTIuNzE5NjYxMSBDODAuMzg0NjUwMiwxMi43MTk2NjExIDgzLjIzMjk4MiwxNS4zOTIxMjY1IDgzLjUyMjQwNzgsMTguNzgzMzMyNiBMODMuNTIyNDA3OCwxOS45MTg3MjU5IEM4My4yMzI5ODIsMjMuMzEwMDMyNiA4MC4zODQ2NTAyLDI1Ljk4MjQ5OCA3Ni45MTk3ODExLDI1Ljk4MjQ5OCBNODcuODc0MzQ2OCwxOC41OTc0MTY3IEw4Ny44NzQzNDY4LDguODg1ODc0NjIgTDgzLjUyMjQwNzgsOC44ODU4NzQ2MiBMODMuNTIyNDA3OCwxMC41ODAzMjIgQzgxLjY4MzI0NzUsOS4xOTIzODQ1OSA3OS4zOTYyODEyLDguMzY3NzIyMDQgNzYuOTE5NzgxMSw4LjM2NzcyMjA0IEM3MC44NjM1NDYyLDguMzY3NzIyMDQgNjUuOTM2NDczOSwxMy4yOTQ3OTQ0IDY1LjkzNjQ3MzksMTkuMzUxMDI5MyBDNjUuOTM2NDczOSwyNS40MDczNjQ3IDcwLjg2MzU0NjIsMzAuMzM0MzM2NSA3Ni45MTk3ODExLDMwLjMzNDMzNjUgQzc5LjM5NjI4MTIsMzAuMzM0MzM2NSA4MS42ODMyNDc1LDI5LjUwOTc3NDUgODMuNTIyNDA3OCwyOC4xMjE3MzY2IEw4My41MjI0MDc4LDI5LjYwOTE2NDEgTDg3Ljg3NDM0NjgsMjkuNjA5MTY0MSBMODcuODc0MzQ2OCwyMC4xMDQ3NDIzIEM4Ny44OTEzMzA0LDE5Ljg1NTQxNCA4Ny45MDMwODg0LDE5LjYwNDY3ODggODcuOTAzMDg4NCwxOS4zNTEwMjkzIEM4Ny45MDMwODg0LDE5LjA5NzQ4MDIgODcuODkxMzMwNCwxOC44NDY3NDUgODcuODc0MzQ2OCwxOC41OTc0MTY3IiBpZD0iRmlsbC0xMyIgZmlsbD0iIzAwNzNGRiIgbWFzaz0idXJsKCNtYXNrLTIpIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNODUuMzI2MTkzOCwtMS4wMDQ5NTA3ZS0wNSBDODMuOTAyOTgyNiwtMS4wMDQ5NTA3ZS0wNSA4Mi43NDkyOTkyLDEuMTUzNjczMzYgODIuNzQ5Mjk5MiwyLjU3Njg4NDU1IEM4Mi43NDkyOTkyLDQuMDAwMDk1NzMgODMuOTAyOTgyNiw1LjE1Mzc3OTE0IDg1LjMyNjE5MzgsNS4xNTM3NzkxNCBDODYuNzQ5NDA1LDUuMTUzNzc5MTQgODcuOTAzMDg4NCw0LjAwMDA5NTczIDg3LjkwMzA4ODQsMi41NzY4ODQ1NSBDODcuOTAzMDg4NCwxLjE1MzY3MzM2IDg2Ljc0OTQwNSwtMS4wMDQ5NTA3ZS0wNSA4NS4zMjYxOTM4LC0xLjAwNDk1MDdlLTA1IiBpZD0iRmlsbC0xNCIgZmlsbD0iIzAwNzNGRiIgbWFzaz0idXJsKCNtYXNrLTIpIj48L3BhdGg+CiAgICAgICAgICAgICAgICA8cGF0aCBkPSJNNzguNjM0MTA2NCwtMS4wMDQ5NTA3ZS0wNSBDNzcuMjEwODk1MywtMS4wMDQ5NTA3ZS0wNSA3Ni4wNTcyMTE4LDEuMTUzNjczMzYgNzYuMDU3MjExOCwyLjU3Njg4NDU1IEM3Ni4wNTcyMTE4LDQuMDAwMDk1NzMgNzcuMjEwODk1Myw1LjE1Mzc3OTE0IDc4LjYzNDEwNjQsNS4xNTM3NzkxNCBDODAuMDU3MzE3Niw1LjE1Mzc3OTE0IDgxLjIxMTAwMSw0LjAwMDA5NTczIDgxLjIxMTAwMSwyLjU3Njg4NDU1IEM4MS4yMTEwMDEsMS4xNTM2NzMzNiA4MC4wNTczMTc2LC0xLjAwNDk1MDdlLTA1IDc4LjYzNDEwNjQsLTEuMDA0OTUwN2UtMDUiIGlkPSJGaWxsLTE1IiBmaWxsPSIjRjc0MDZGIiBtYXNrPSJ1cmwoI21hc2stMikiPjwvcGF0aD4KICAgICAgICAgICAgICAgIDxwYXRoIGQ9Ik03MS45NDIwMDkxLC0xLjAwNDk1MDdlLTA1IEM3MC41MTg3OTc5LC0xLjAwNDk1MDdlLTA1IDY5LjM2NTExNDUsMS4xNTM2NzMzNiA2OS4zNjUxMTQ1LDIuNTc2ODg0NTUgQzY5LjM2NTExNDUsNC4wMDAwOTU3MyA3MC41MTg3OTc5LDUuMTUzNzc5MTQgNzEuOTQyMDA5MSw1LjE1Mzc3OTE0IEM3My4zNjUyMjAyLDUuMTUzNzc5MTQgNzQuNTE4OTAzNyw0LjAwMDA5NTczIDc0LjUxODkwMzcsMi41NzY4ODQ1NSBDNzQuNTE4OTAzNywxLjE1MzY3MzM2IDczLjM2NTIyMDIsLTEuMDA0OTUwN2UtMDUgNzEuOTQyMDA5MSwtMS4wMDQ5NTA3ZS0wNSIgaWQ9IkZpbGwtMTYiIGZpbGw9IiM4Q0M2M0YiIG1hc2s9InVybCgjbWFzay0yKSI+PC9wYXRoPgogICAgICAgICAgICA8L2c+CiAgICAgICAgPC9nPgogICAgPC9nPgo8L3N2Zz4=" alt="Arpalus" />
+          <span class="x"><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M4 4l10 10M14 4L4 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+          <img class="logo" src="data:image/png;base64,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" alt="Instacart" />
+        </div>
+      </div>
+
+      <div class="three-up">
+        <div class="who-row is-customer">
+          <svg class="tm-ico" viewBox="0 0 64 64" fill="none">
+            <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#0A2C34" stroke-opacity="0.08"/>
+            <circle cx="28" cy="30" r="14" fill="#6D0035"/>
+            <circle cx="40" cy="38" r="10" fill="url(#gCpg2)"/>
+            <defs><linearGradient id="gCpg2" x1="30" y1="38" x2="50" y2="38"><stop stop-color="#E5BACF"/><stop offset="1" stop-color="#AA3F73"/></linearGradient></defs>
+          </svg>
+          <div>
+            <div class="role">Pays for the data to improve in-app availability</div>
+            <div class="name">Instacart</div>
+          </div>
+          <div class="tag">Customer</div>
+        </div>
+
+        <div class="who-row is-user">
+          <svg class="tm-ico" viewBox="0 0 64 64" fill="none">
+            <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#0A2C34" stroke-opacity="0.08"/>
+            <circle cx="32" cy="26" r="10" fill="#E3AA22"/>
+            <path d="M14 50C14 41 22 34 32 34C42 34 50 41 50 50V52H14V50Z" fill="url(#gGw2)"/>
+            <defs><linearGradient id="gGw2" x1="32" y1="34" x2="32" y2="52"><stop stop-color="#F1C14F"/><stop offset="1" stop-color="#F8D98F"/></linearGradient></defs>
+          </svg>
+          <div>
+            <div class="role">Does the work · paid by the batch</div>
+            <div class="name">Gig workers</div>
+          </div>
+          <div class="tag">User</div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>The user and the customer aren't the same person</div>
+      <div>02 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 3 — CHALLENGE ============ -->
+  <section class="slide s3" data-screen-label="03 Challenge">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>02 · The challenge</span></div>
+      <div>Right UI. Wrong use case.</div>
+    </header>
+
+    <div class="body">
+      <div class="col-left">
+        <span class="eyebrow">Where the UI came from</span>
+        <h2 class="t s3-title">Built for planogram compliance. Inherited by gig workers.</h2>
+
+        <div class="origin-block">
+          <div class="origin-row">
+            <div class="origin-tag">Original use case</div>
+            <div class="origin-body"><b>Planogram compliance.</b> A store manager walks the aisle and checks, in real time, that every SKU is in the right place. Model runs on-device. Bounding boxes <i>are</i> the product — one box per SKU, instantly verifiable.</div>
+          </div>
+          <div class="origin-row">
+            <div class="origin-tag inherit">Inherited by</div>
+            <div class="origin-body"><b>Gig-worker data collection.</b> Same UI, different job: capture clean shelf imagery for cloud processing. No real-time check. Bounding boxes answered a question nobody was asking — and warnings filled the silence where "done?" should have been.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <div class="phone-frame">
+          <video src="Demo_Video_V2.mp4" autoplay loop muted playsinline></video>
+        </div>
+        <div class="phone-cap">v1 · captured in production</div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>The paradigm wasn't wrong — it was misapplied</div>
+      <div>03 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 4 — APPROACH ============ -->
+  <section class="slide s4" data-screen-label="04 Approach">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>02 · The decision</span></div>
+      <div>Change the paradigm</div>
+    </header>
+
+    <div class="body">
+      <div>
+        <span class="eyebrow">Right UI · wrong use case</span>
+        <h2 class="t">The paradigm wasn't wrong.<br/>It was misapplied.</h2>
+
+        <div class="stance-stack">
+          <div class="stance"><div class="who">Eng &amp; CEO</div><div class="said">"More warnings. Gate submission."</div></div>
+          <div class="stance mine"><div class="who">My call</div><div class="said">"Make the right behavior the obvious one. Replace point detection with a coverage grid."</div></div>
+        </div>
+      </div>
+
+      <div class="compare">
+        <div class="compare-pair">
+          <div class="h before"><div class="lbl">Before</div><div class="name">Point detection + warnings</div></div>
+          <div class="h after"><div class="lbl">After</div><div class="name">Coverage grid</div></div>
+        </div>
+        <div class="viz-pair">
+          <div class="viz">
+            <div class="shelf"></div>
+            <div class="bbox" style="top: 14%; left: 10%; width: 28%; height: 8%;"></div>
+            <div class="bbox" style="top: 16%; left: 44%; width: 22%; height: 8%;"></div>
+            <div class="bbox dim" style="top: 30%; left: 12%; width: 24%; height: 8%;"></div>
+            <div class="bbox" style="top: 32%; left: 44%; width: 26%; height: 8%;"></div>
+            <div class="bbox dim" style="top: 32%; left: 74%; width: 14%; height: 8%;"></div>
+            <div class="bbox" style="top: 48%; left: 14%; width: 24%; height: 8%;"></div>
+            <div class="bbox" style="top: 50%; left: 46%; width: 22%; height: 8%;"></div>
+            <div class="bbox dim" style="top: 52%; left: 72%; width: 16%; height: 8%;"></div>
+            <div class="bbox" style="top: 66%; left: 10%; width: 28%; height: 8%;"></div>
+            <div class="bbox" style="top: 68%; left: 46%; width: 22%; height: 8%;"></div>
+            <div class="badge-bot"><span class="ok">23 found</span><span class="miss">Done? · ?</span></div>
+          </div>
+          <div class="viz">
+            <div class="pct">72% covered</div>
+            <div class="grid-cov">
+              <div class="tile f3"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f1"></div>
+              <div class="tile f3"></div><div class="tile f3"></div><div class="tile f3"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f1"></div>
+              <div class="tile f2"></div><div class="tile f3"></div><div class="tile f3"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile"></div>
+              <div class="tile f3"></div><div class="tile f3"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f1"></div><div class="tile"></div>
+              <div class="tile f3"></div><div class="tile f2"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f1"></div><div class="tile"></div>
+              <div class="tile f2"></div><div class="tile f3"></div><div class="tile f2"></div><div class="tile f1"></div><div class="tile"></div><div class="tile"></div>
+              <div class="tile f2"></div><div class="tile f1"></div><div class="tile f1"></div><div class="tile"></div><div class="tile"></div><div class="tile"></div>
+              <div class="tile f1"></div><div class="tile f1"></div><div class="tile"></div><div class="tile"></div><div class="tile"></div><div class="tile"></div>
+            </div>
+            <div class="progress"><i></i></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>Frame the goal · don't police the behavior</div>
+      <div>04 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 5 — RESULTS ============ -->
+  <section class="slide s5" data-screen-label="05 Results">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>02 · Results</span></div>
+      <div>30 days post-rollout</div>
+    </header>
+
+    <div class="body">
+      <div class="big-stat">
+        <div class="k">Scan quality for Instacart</div>
+        <div class="v"><span class="sign">+</span>45<span class="unit">%</span></div>
+        <div class="desc">More usable shelf data: better coverage, less blur, fewer dropped frames. Translated directly into Instacart's product-availability accuracy.</div>
+      </div>
+
+      <div class="side-stat-stack">
+        <div class="side-stat dark">
+          <div class="k">Shopper satisfaction with the scan flow</div>
+          <div class="v"><span class="sign" style="color: var(--teal-2);">+</span>38<span class="small">pts</span></div>
+          <div class="desc">From the post-batch survey. The grid showed shoppers their progress instead of warning them about it.</div>
+        </div>
+        <div class="side-stat">
+          <div class="k">Quality submissions</div>
+          <div class="v">52% <span class="small">→</span> 94%</div>
+          <div class="desc">Same user. Same incentives. Different paradigm.</div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>Better data for the customer · happier users doing the work</div>
+      <div>05 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 6 — PARALLEL ============ -->
+  <section class="slide s6" data-screen-label="06 Parallel">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>03 · The parallel</span></div>
+      <div>Same shape · different industry</div>
+    </header>
+
+    <div class="body">
+      <div>
+        <span class="eyebrow">Why this is the same problem</span>
+        <h2 class="t">The user who creates the outcome rarely pays for it.</h2>
+      </div>
+
+      <div class="parallel">
+        <div class="pcol">
+          <div class="pcol-head">
+            <svg class="tm-ico" viewBox="0 0 64 64" fill="none">
+              <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#0A2C34" stroke-opacity="0.08"/>
+              <circle cx="28" cy="30" r="14" fill="#6D0035"/>
+              <circle cx="40" cy="38" r="10" fill="url(#gP1)"/>
+              <defs><linearGradient id="gP1" x1="30" y1="38" x2="50" y2="38"><stop stop-color="#E5BACF"/><stop offset="1" stop-color="#AA3F73"/></linearGradient></defs>
+            </svg>
+            <div>
+              <div class="domain">Arpalus / Instacart</div>
+              <h3>Retail intelligence</h3>
+            </div>
+          </div>
+          <div class="triplet">
+            <div class="row"><div class="k">Pays</div><div class="v">Instacart</div></div>
+            <div class="row"><div class="k">Uses it</div><div class="v user">Gig worker</div></div>
+            <div class="row"><div class="k">ROI dies in</div><div class="v">Mid-batch friction</div></div>
+          </div>
+        </div>
+
+        <div class="bridge">
+          <div class="line"></div>
+          <div class="symbol">≡</div>
+          <div>Same shape</div>
+          <div class="line"></div>
+        </div>
+
+        <div class="pcol tm">
+          <div class="pcol-head">
+            <svg class="tm-ico" viewBox="0 0 64 64" fill="none">
+              <rect x="0.5" y="0.5" width="63" height="63" rx="11.5" stroke="#fff" stroke-opacity="0.15"/>
+              <path d="M16 26.21C16 19.47 21.47 14 28.21 14S40.42 19.47 40.42 26.21V42.57C40.42 44.15 39.14 45.43 37.57 45.43H18.86C17.28 45.43 16 44.15 16 42.57V26.21Z" fill="#0C85A3"/>
+              <path d="M29.38 35.35C29.38 30.21 33.55 26.04 38.69 26.04S48 30.21 48 35.35V47.82C48 49.02 47.02 50 45.82 50H31.56C30.36 50 29.38 49.02 29.38 47.82V35.35Z" fill="url(#gP2)"/>
+              <defs><linearGradient id="gP2" x1="38.69" y1="26.04" x2="38.69" y2="50"><stop stop-color="#BDE3ED"/><stop offset="1" stop-color="#65BFD5"/></linearGradient></defs>
+            </svg>
+            <div>
+              <div class="domain">TailorMed</div>
+              <h3>Patient affordability</h3>
+            </div>
+          </div>
+          <div class="triplet">
+            <div class="row"><div class="k">Pays</div><div class="v">Health systems</div></div>
+            <div class="row"><div class="k">Uses it</div><div class="v user">Financial navigator</div></div>
+            <div class="row"><div class="k">ROI dies in</div><div class="v">Workflows they route around</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="thesis">
+        <div class="body-text">When the user is not the customer, <b>UX friction silently destroys enterprise ROI.</b></div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>Why this case · why TailorMed</div>
+      <div>06 / 07</div>
+    </footer>
+  </section>
+
+  <!-- ============ SLIDE 7 — REFLECTION ============ -->
+  <section class="slide s7" data-screen-label="07 Reflection">
+    <header class="chrome">
+      <div class="brand"><span class="dot"></span><span>03 · What I'd carry forward</span></div>
+      <div>Reflection</div>
+    </header>
+
+    <div class="body">
+      <div class="reflect-head">
+        <span class="eyebrow">The takeaway</span>
+        <h2 class="t">Paradigms beat instructions.</h2>
+        <p class="lede">If you're writing a tooltip to explain a behavior, you've usually already lost. The job is to make the right move the obvious one.</p>
+        <div class="sig"><span class="swatch"></span><span>Arpalus → TailorMed</span></div>
+      </div>
+
+      <div class="reflect-cards">
+        <div class="reflect-section kept">
+          <div class="reflect-section-head">
+            <span class="glyph">+</span>
+            <span class="lbl">Worked</span>
+            <span class="sub">Keep doing</span>
+          </div>
+          <div class="reflect-row">
+            <div class="lead">Reframe user failure as UI mismatch.</div>
+            <div class="body-text">Changed the internal narrative before the data was conclusive.</div>
+          </div>
+          <div class="reflect-row">
+            <div class="lead">Field observation first.</div>
+            <div class="body-text">Watched the worker, not the dashboard.</div>
+          </div>
+        </div>
+
+        <div class="reflect-section changed">
+          <div class="reflect-section-head">
+            <span class="glyph">−</span>
+            <span class="lbl">Would change</span>
+            <span class="sub">Do differently</span>
+          </div>
+          <div class="reflect-row">
+            <div class="lead">Prototype faster, lo-fi first.</div>
+            <div class="body-text">Lead the room with the worker's story, not the metric.</div>
+          </div>
+          <div class="reflect-row">
+            <div class="lead">Instrument the session earlier.</div>
+            <div class="body-text">Drop-off mid-shelf was the real signal — found months later than it should have been.</div>
+          </div>
+          <div class="reflect-row">
+            <div class="lead">Document the use-case shift formally.</div>
+            <div class="body-text">When a UI gets inherited, name it as a new product — not a feature reuse.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <div>Thank you</div>
+      <div>07 / 07</div>
+    </footer>
+  </section>
+
+</deck-stage>
+
+<!-- ============ SPEAKER NOTES PANEL ============ -->
+<div id="notes-panel" aria-hidden="true">
+  <div id="notes-header">
+    <span id="notes-slide-num">Slide 1 / 7</span>
+    <span id="notes-hint">Press <kbd>N</kbd> to hide</span>
+    <button id="notes-close" aria-label="Close notes">✕</button>
+  </div>
+  <div id="notes-body"></div>
+</div>
+
+<button id="notes-toggle" title="Speaker notes (N)">
+  <svg width="18" height="18" viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <rect x="2" y="2" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.5"/>
+    <path d="M5 8h8M5 5.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M6 12l-2 3.5h10L12 12" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+  Notes
+</button>
+
+<style>
+  #notes-toggle {
+    position: fixed;
+    bottom: 22px;
+    right: 24px;
+    z-index: 2147483100;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 14px 8px 10px;
+    background: rgba(10,44,52,0.88);
+    color: rgba(255,255,255,0.82);
+    border: none;
+    border-radius: 999px;
+    font: 500 13px/1 'Inter', system-ui, sans-serif;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: background 150ms, color 150ms, opacity 150ms;
+    opacity: 0.55;
+  }
+  #notes-toggle:hover { background: rgba(10,44,52,0.96); color: #fff; opacity: 1; }
+  body.notes-open #notes-toggle { opacity: 1; background: #0A2C34; color: #65BFD5; }
+
+  #notes-panel {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 2147483050;
+    background: #0A2C34;
+    color: rgba(255,255,255,0.92);
+    transform: translateY(100%);
+    transition: transform 300ms cubic-bezier(.4,0,.2,1);
+    max-height: 38vh;
+    display: flex;
+    flex-direction: column;
+    font-family: 'Inter', system-ui, sans-serif;
+    box-shadow: 0 -4px 32px rgba(0,0,0,0.35);
+  }
+  body.notes-open #notes-panel {
+    transform: translateY(0);
+  }
+
+  #notes-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 20px;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    flex-shrink: 0;
+  }
+  #notes-slide-num {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #65BFD5;
+  }
+  #notes-hint {
+    font-size: 12px;
+    color: rgba(255,255,255,0.38);
+    margin-left: 4px;
+  }
+  #notes-hint kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    background: rgba(255,255,255,0.1);
+    border-radius: 3px;
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+  }
+  #notes-close {
+    margin-left: auto;
+    background: none;
+    border: none;
+    color: rgba(255,255,255,0.45);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+    padding: 4px 6px;
+    border-radius: 4px;
+    transition: color 120ms, background 120ms;
+  }
+  #notes-close:hover { color: #fff; background: rgba(255,255,255,0.1); }
+
+  #notes-body {
+    padding: 18px 24px 24px;
+    font-size: 18px;
+    line-height: 1.65;
+    color: rgba(255,255,255,0.88);
+    overflow-y: auto;
+    font-weight: 400;
+    max-width: 1200px;
+  }
+</style>
+
+<script>
+(function() {
+  const notes = (() => {
+    try { return JSON.parse(document.getElementById('speaker-notes').textContent); } catch(e) { return []; }
+  })();
+
+  const panel = document.getElementById('notes-panel');
+  const toggleBtn = document.getElementById('notes-toggle');
+  const closeBtn = document.getElementById('notes-close');
+  const body = document.getElementById('notes-body');
+  const slideNum = document.getElementById('notes-slide-num');
+  let total = 7;
+
+  function setNote(index) {
+    total = document.querySelectorAll('.slide').length || total;
+    slideNum.textContent = `Slide ${index + 1} / ${total}`;
+    body.textContent = notes[index] || '(no notes for this slide)';
+  }
+
+  function open() { document.body.classList.add('notes-open'); panel.removeAttribute('aria-hidden'); }
+  function close() { document.body.classList.remove('notes-open'); panel.setAttribute('aria-hidden', 'true'); }
+  function toggle() { document.body.classList.contains('notes-open') ? close() : open(); }
+
+  toggleBtn.addEventListener('click', toggle);
+  closeBtn.addEventListener('click', close);
+
+  window.addEventListener('keydown', function(e) {
+    if (e.target && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))) return;
+    if (e.key === 'n' || e.key === 'N') { e.preventDefault(); toggle(); }
+  });
+
+  window.addEventListener('message', function(e) {
+    if (e.data && typeof e.data.slideIndexChanged === 'number') setNote(e.data.slideIndexChanged);
+  });
+
+  document.addEventListener('slidechange', function(e) {
+    if (e.detail && typeof e.detail.index === 'number') setNote(e.detail.index);
+  });
+
+  setNote(0);
+})();
+</script>
+
+</body>
+</html>
